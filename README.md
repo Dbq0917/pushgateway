@@ -255,6 +255,25 @@ failed `POST`/`PUT` to each group. This will override any pushed metric by that
 name. A value of zero for either metric implies that the group has never seen a
 successful or failed `POST`/`PUT`.
 
+### Automatic expiration of metric groups
+
+By default, the Pushgateway keeps a metric group forever until it is deleted
+via the [API](#delete-method). The `--metrics.expiration-interval` flag allows
+metric groups to be removed automatically: a group whose last successful push
+is older than the configured interval is deleted entirely, together with all
+of its metrics.
+
+The expiration baseline is the time of the last successful push to the group.
+A failed push does not extend the lifetime of a group; it only updates the
+`push_failure_time_seconds` gauge. A group that has never had a successful
+push is never expired, because its baseline is the zero timestamp. This also
+applies to groups restored from a persistence file written before this feature
+existed: such groups have no baseline and are therefore retained until they
+receive a successful push or are deleted manually.
+
+A value of `0s` (the default) disables automatic expiration and preserves the
+traditional Pushgateway behavior.
+
 ## API
 
 All pushes are done via HTTP. The interface is vaguely REST-like.
@@ -500,6 +519,7 @@ The query API allows accessing pushed metrics and build and runtime information.
             "flags": {
               "log.format": "logfmt",
               "log.level": "info",
+              "metrics.expiration-interval": "0s",
               "persistence.file": "",
               "persistence.interval": "5m0s",
               "push.disable-consistency-check": "false",

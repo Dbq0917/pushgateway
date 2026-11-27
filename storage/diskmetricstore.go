@@ -54,7 +54,11 @@ type DiskMetricStore struct {
 	metricGroups    GroupingKeyToMetricGroup
 	persistenceFile string
 	predefinedHelp  map[string]string
-	logger          *slog.Logger
+	// metricsExpirationInterval defines after how long without a successful
+	// push a whole metric group is garbage collected. A zero or negative
+	// value disables expiration entirely.
+	metricsExpirationInterval time.Duration
+	logger                    *slog.Logger
 }
 
 type mfStat struct {
@@ -75,21 +79,30 @@ type mfStat struct {
 // If a non-nil Gatherer is provided, the help strings of metrics gathered by it
 // will be used as standard. Pushed metrics with deviating help strings will be
 // adjusted to avoid inconsistent expositions.
+//
+// If metricsExpirationInterval is greater than zero, a metric group is
+// automatically removed once the time since its last successful push exceeds
+// that interval. Failed pushes do not extend the lifetime of a group, and
+// groups that have never had a successful push (including groups restored from
+// a persistence file written before expiration was supported) are never
+// removed. A zero or negative interval disables automatic expiration.
 func NewDiskMetricStore(
 	persistenceFile string,
 	persistenceInterval time.Duration,
+	metricsExpirationInterval time.Duration,
 	gatherPredefinedHelpFrom prometheus.Gatherer,
 	logger *slog.Logger,
 ) *DiskMetricStore {
 	// TODO: Do that outside of the constructor to allow the HTTP server to
 	//  serve /-/healthy and /-/ready earlier.
 	dms := &DiskMetricStore{
-		writeQueue:      make(chan WriteRequest, writeQueueCapacity),
-		drain:           make(chan struct{}),
-		done:            make(chan error),
-		metricGroups:    GroupingKeyToMetricGroup{},
-		persistenceFile: persistenceFile,
-		logger:          logger,
+		writeQueue:                make(chan WriteRequest, writeQueueCapacity),
+		drain:                     make(chan struct{}),
+		done:                      make(chan error),
+		metricGroups:              GroupingKeyToMetricGroup{},
+		persistenceFile:           persistenceFile,
+		metricsExpirationInterval: metricsExpirationInterval,
+		logger:                    logger,
 	}
 	if err := dms.restore(); err != nil {
 		logger.Error("could not load persisted metrics", "err", err)
@@ -101,6 +114,7 @@ func NewDiskMetricStore(
 	}
 
 	go dms.loop(persistenceInterval)
+	go dms.garbageCollectLoop()
 	return dms
 }
 
@@ -113,6 +127,47 @@ func (dms *DiskMetricStore) SubmitWriteRequest(req WriteRequest) {
 func (dms *DiskMetricStore) Shutdown() error {
 	close(dms.drain)
 	return <-dms.done
+}
+
+// garbageCollectLoop periodically removes metric groups that have not seen a
+// successful push within the configured expiration interval. It runs in its
+// own goroutine and shares the same lock as the write and read paths, so a
+// group can neither be collected while a push to it is in progress nor read
+// while it is being removed.
+func (dms *DiskMetricStore) garbageCollectLoop() {
+	if dms.metricsExpirationInterval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(dms.metricsExpirationInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-dms.drain:
+			return
+		case now := <-ticker.C:
+			dms.garbageCollect(now)
+		}
+	}
+}
+
+// garbageCollect deletes all metric groups whose last successful push is more
+// than the expiration interval in the past. Groups with a zero LastPush, i.e.
+// groups that have never been pushed to successfully (including those restored
+// from legacy persistence files), are left untouched.
+func (dms *DiskMetricStore) garbageCollect(now time.Time) {
+	expirationCutoff := now.Add(-dms.metricsExpirationInterval)
+
+	dms.lock.Lock()
+	defer dms.lock.Unlock()
+
+	for key, group := range dms.metricGroups {
+		if group.LastPush.IsZero() {
+			continue
+		}
+		if group.LastPush.Before(expirationCutoff) {
+			delete(dms.metricGroups, key)
+		}
+	}
 }
 
 // Healthy implements the MetricStore interface.
@@ -281,8 +336,9 @@ func (dms *DiskMetricStore) processWriteRequest(wr WriteRequest) {
 	group, ok := dms.metricGroups[key]
 	if !ok {
 		group = MetricGroup{
-			Labels:  wr.Labels,
-			Metrics: NameToTimestampedMetricFamilyMap{},
+			Labels:   wr.Labels,
+			Metrics:  NameToTimestampedMetricFamilyMap{},
+			LastPush: wr.Timestamp,
 		}
 		dms.metricGroups[key] = group
 	} else if wr.Replace {
@@ -294,6 +350,10 @@ func (dms *DiskMetricStore) processWriteRequest(wr WriteRequest) {
 			}
 		}
 	}
+	// A successful push is the only event that extends the lifetime of the
+	// group. A failed push goes through setPushFailedTimestamp instead and
+	// does not touch LastPush.
+	group.LastPush = wr.Timestamp
 	wr.MetricFamilies[pushMetricName] = newPushTimestampGauge(wr.Labels, wr.Timestamp)
 	// Only add a zero push-failed metric if none is there yet, so that a
 	// previously added fail timestamp is retained.
@@ -306,6 +366,10 @@ func (dms *DiskMetricStore) processWriteRequest(wr WriteRequest) {
 			GobbableMetricFamily: (*GobbableMetricFamily)(mf),
 		}
 	}
+	// Map elements are not addressable, so all mutations above happened on
+	// a local copy of the group. Write it back to persist them, including
+	// the updated LastPush baseline.
+	dms.metricGroups[key] = group
 }
 
 func (dms *DiskMetricStore) setPushFailedTimestamp(wr WriteRequest) {

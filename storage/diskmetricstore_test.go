@@ -14,6 +14,7 @@
 package storage
 
 import (
+	"encoding/gob"
 	"fmt"
 	"math"
 	"os"
@@ -715,7 +716,7 @@ func TestAddDeletePersistRestore(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 	fileName := path.Join(tempDir, "persistence")
-	dms := NewDiskMetricStore(fileName, 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore(fileName, 100*time.Millisecond, 0, nil, logger)
 
 	// Submit a single simple metric family.
 	ts1 := time.Now()
@@ -848,7 +849,7 @@ func TestAddDeletePersistRestore(t *testing.T) {
 	}
 
 	// Load it again.
-	dms = NewDiskMetricStore(fileName, 100*time.Millisecond, nil, logger)
+	dms = NewDiskMetricStore(fileName, 100*time.Millisecond, 0, nil, logger)
 	if err := checkMetricFamilies(
 		dms, mf1a, mf2, mf3, mf5, mfHist,
 		pushTimestamp, pushFailedTimestamp,
@@ -1012,7 +1013,7 @@ func TestAddDeletePersistRestore(t *testing.T) {
 }
 
 func TestNoPersistence(t *testing.T) {
-	dms := NewDiskMetricStore("", 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
 
 	ts1 := time.Now()
 	grouping1 := map[string]string{
@@ -1042,7 +1043,7 @@ func TestNoPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dms = NewDiskMetricStore("", 100*time.Millisecond, nil, logger)
+	dms = NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
 	if err := checkMetricFamilies(dms); err != nil {
 		t.Error(err)
 	}
@@ -1056,8 +1057,258 @@ func TestNoPersistence(t *testing.T) {
 	}
 }
 
+// waitForGroupCount polls the store until it contains exactly want groups or
+// the timeout elapses. It is used to wait for asynchronous garbage collection.
+func waitForGroupCount(t *testing.T, dms *DiskMetricStore, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if got := len(dms.GetMetricFamiliesMap()); got == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(dms.GetMetricFamiliesMap()); got != want {
+		t.Fatalf("expected %d metric groups after garbage collection, got %d", want, got)
+	}
+}
+
+func submitSuccessfulPush(t *testing.T, dms *DiskMetricStore, labels map[string]string, ts time.Time) {
+	t.Helper()
+	errCh := make(chan error, 1)
+	dms.SubmitWriteRequest(WriteRequest{
+		Labels:         labels,
+		Timestamp:      ts,
+		MetricFamilies: testutil.MetricFamiliesMap(mf3),
+		Done:           errCh,
+	})
+	for err := range errCh {
+		t.Fatalf("unexpected error on successful push: %v", err)
+	}
+}
+
+func TestGarbageCollectRemovesExpiredGroups(t *testing.T) {
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
+
+	expiredLabels := map[string]string{"job": "expired", "instance": "i1"}
+	freshLabels := map[string]string{"job": "fresh", "instance": "i1"}
+	expiredKey := groupingKeyFor(expiredLabels)
+	freshKey := groupingKeyFor(freshLabels)
+
+	now := time.Now()
+	submitSuccessfulPush(t, dms, expiredLabels, now.Add(-2*time.Hour))
+	submitSuccessfulPush(t, dms, freshLabels, now.Add(-30*time.Second))
+
+	// With a one-hour expiration interval, the group last pushed two hours
+	// ago is expired, while the group pushed half a minute ago is not.
+	dms.metricsExpirationInterval = time.Hour
+	dms.garbageCollect(now)
+
+	groups := dms.GetMetricFamiliesMap()
+	if _, ok := groups[expiredKey]; ok {
+		t.Error("expected expired group to be garbage collected")
+	}
+	if _, ok := groups[freshKey]; !ok {
+		t.Error("expected fresh group to be retained")
+	}
+
+	if err := dms.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGarbageCollectKeepsNeverPushedGroups(t *testing.T) {
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
+
+	// A group created directly with a zero LastPush, as it would result from
+	// restoring a legacy persistence file, must never be collected, however
+	// far in the past the collection run happens.
+	neverPushedLabels := map[string]string{"job": "never"}
+	neverPushedKey := groupingKeyFor(neverPushedLabels)
+	dms.lock.Lock()
+	dms.metricGroups[neverPushedKey] = MetricGroup{
+		Labels:  neverPushedLabels,
+		Metrics: NameToTimestampedMetricFamilyMap{},
+	}
+	dms.lock.Unlock()
+
+	dms.garbageCollect(time.Now().Add(10 * 24 * time.Hour))
+
+	if _, ok := dms.GetMetricFamiliesMap()[neverPushedKey]; !ok {
+		t.Error("expected group with zero last push time to never be garbage collected")
+	}
+
+	if err := dms.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailedPushDoesNotExtendLifetime(t *testing.T) {
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
+
+	labels := map[string]string{"job": "flaky", "instance": "i1"}
+	key := groupingKeyFor(labels)
+
+	now := time.Now()
+	// A successful push a long time ago establishes the expiration baseline.
+	submitSuccessfulPush(t, dms, labels, now.Add(-2*time.Hour))
+
+	// A recent failed push must only update the failure gauge and must not
+	// extend the lifetime of the group.
+	errCh := make(chan error, 1)
+	dms.SubmitWriteRequest(WriteRequest{
+		Labels:         labels,
+		Timestamp:      now.Add(-time.Minute),
+		MetricFamilies: testutil.MetricFamiliesMap(mf1ts),
+		Done:           errCh,
+	})
+	for err := range errCh {
+		if err != errTimestamp {
+			t.Errorf("expected error %q, got %q", errTimestamp, err)
+		}
+	}
+
+	dms.lock.RLock()
+	gotLastPush := dms.metricGroups[key].LastPush
+	dms.lock.RUnlock()
+	if want := now.Add(-2 * time.Hour); !gotLastPush.Equal(want) {
+		t.Errorf("expected last successful push %v to be retained, got %v", want, gotLastPush)
+	}
+
+	dms.garbageCollect(now)
+	if _, ok := dms.GetMetricFamiliesMap()[key]; ok {
+		t.Error("expected group to be garbage collected despite a recent failed push")
+	}
+
+	if err := dms.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExpirationLoopRemovesStaleGroups(t *testing.T) {
+	// A short expiration interval also drives the periodic garbage
+	// collection loop at the same cadence.
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 50*time.Millisecond, nil, logger)
+
+	staleLabels := map[string]string{"job": "stale"}
+	submitSuccessfulPush(t, dms, staleLabels, time.Now().Add(-time.Hour))
+	waitForGroupCount(t, dms, 0, 2*time.Second)
+
+	// A newly pushed group must not be swept away.
+	freshLabels := map[string]string{"job": "fresh"}
+	submitSuccessfulPush(t, dms, freshLabels, time.Now())
+	waitForGroupCount(t, dms, 1, 2*time.Second)
+
+	if err := dms.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSuccessfulPushUpdatesBaselineOfExistingGroup(t *testing.T) {
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
+
+	labels := map[string]string{"job": "renewed"}
+	key := groupingKeyFor(labels)
+
+	first := time.Now().Add(-2 * time.Hour)
+	submitSuccessfulPush(t, dms, labels, first)
+
+	// A second successful push to the same, already existing group must
+	// refresh the expiration baseline. Map elements are not addressable, so
+	// this guards against mutating a local copy of the group.
+	second := time.Now()
+	submitSuccessfulPush(t, dms, labels, second)
+
+	dms.lock.RLock()
+	gotLastPush := dms.metricGroups[key].LastPush
+	dms.lock.RUnlock()
+	if !gotLastPush.Equal(second) {
+		t.Fatalf("expected last push baseline %v to be updated on existing group, got %v", second, gotLastPush)
+	}
+
+	// With a one-hour interval, the refreshed group must be retained.
+	dms.metricsExpirationInterval = time.Hour
+	dms.garbageCollect(time.Now())
+	if _, ok := dms.GetMetricFamiliesMap()[key]; !ok {
+		t.Fatal("expected group with a refreshed push baseline to be retained")
+	}
+
+	if err := dms.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// legacyMetricGroup mirrors MetricGroup as it was persisted before the
+// LastPush field was introduced. It is used to verify that old persistence
+// files can still be loaded and are treated as never expiring.
+type legacyMetricGroup struct {
+	Labels  map[string]string
+	Metrics NameToTimestampedMetricFamilyMap
+}
+
+func TestRestoreLegacyPersistenceNeverExpires(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "diskmetricstore.TestRestoreLegacyPersistence.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+	fileName := path.Join(tempDir, "persistence")
+
+	labels := map[string]string{"job": "legacy"}
+	legacyGroups := GroupingKeyToMetricGroup{}
+	legacyGroups[groupingKeyFor(labels)] = MetricGroup{
+		Labels: labels,
+		Metrics: NameToTimestampedMetricFamilyMap{
+			"mf3": {
+				Timestamp:            time.Now().Add(-24 * time.Hour),
+				GobbableMetricFamily: (*GobbableMetricFamily)(mf3),
+			},
+		},
+	}
+
+	f, err := os.Create(fileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Encode through the legacy shape (without the LastPush field) to
+	// reproduce an old persistence file.
+	legacy := make(map[string]legacyMetricGroup, len(legacyGroups))
+	for k, g := range legacyGroups {
+		legacy[k] = legacyMetricGroup{Labels: g.Labels, Metrics: g.Metrics}
+	}
+	if err := gob.NewEncoder(f).Encode(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dms := NewDiskMetricStore(fileName, 100*time.Millisecond, 50*time.Millisecond, nil, logger)
+
+	key := groupingKeyFor(labels)
+	groups := dms.GetMetricFamiliesMap()
+	group, ok := groups[key]
+	if !ok {
+		t.Fatal("expected legacy group to be restored")
+	}
+	if !group.LastPush.IsZero() {
+		t.Errorf("expected restored legacy group to have zero last push time, got %v", group.LastPush)
+	}
+
+	// Even with expiration enabled, the legacy group must survive several
+	// collection cycles because its baseline time is the zero value.
+	time.Sleep(200 * time.Millisecond)
+	if _, ok := dms.GetMetricFamiliesMap()[key]; !ok {
+		t.Error("expected legacy group without a last push baseline to never expire")
+	}
+
+	if err := dms.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRejectTimestamps(t *testing.T) {
-	dms := NewDiskMetricStore("", 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
 
 	ts1 := time.Now()
 	grouping1 := map[string]string{
@@ -1095,7 +1346,7 @@ func TestRejectTimestamps(t *testing.T) {
 }
 
 func TestRejectInconsistentPush(t *testing.T) {
-	dms := NewDiskMetricStore("", 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
 
 	ts1 := time.Now()
 	grouping1 := map[string]string{
@@ -1181,7 +1432,7 @@ func TestRejectInconsistentPush(t *testing.T) {
 }
 
 func TestSanitizeLabels(t *testing.T) {
-	dms := NewDiskMetricStore("", 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
 
 	// Push mf1c with the grouping matching mf1b, mf1b should end up in storage.
 	ts1 := time.Now()
@@ -1260,7 +1511,7 @@ func TestSanitizeLabels(t *testing.T) {
 }
 
 func TestReplace(t *testing.T) {
-	dms := NewDiskMetricStore("", 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
 
 	// First do an invalid push to set pushFailedTimestamp and to later
 	// verify that it is retained and not replaced.
@@ -1399,7 +1650,7 @@ func TestGetMetricFamiliesMap(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 	fileName := path.Join(tempDir, "persistence")
 
-	dms := NewDiskMetricStore(fileName, 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore(fileName, 100*time.Millisecond, 0, nil, logger)
 
 	labels1 := map[string]string{
 		"job":      "job1",
@@ -1471,7 +1722,7 @@ func TestGetMetricFamiliesMap(t *testing.T) {
 }
 
 func TestHelpStringFix(t *testing.T) {
-	dms := NewDiskMetricStore("", 100*time.Millisecond, prometheus.DefaultGatherer, logger)
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, prometheus.DefaultGatherer, logger)
 
 	ts1 := time.Now()
 	errCh := make(chan error, 1)
@@ -1564,7 +1815,7 @@ func TestCheckWriteRequestInconsistentHelpAllocs(t *testing.T) {
 		})
 	}
 
-	dms := NewDiskMetricStore("", 100*time.Millisecond, nil, logger)
+	dms := NewDiskMetricStore("", 100*time.Millisecond, 0, nil, logger)
 	errCh := make(chan error, 1)
 	dms.SubmitWriteRequest(WriteRequest{
 		Labels:         map[string]string{"job": "job1"},

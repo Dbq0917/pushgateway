@@ -1,3 +1,7 @@
+## Unreleased
+
+* [FEATURE] Add `--metrics.expiration-interval` flag to automatically delete metric groups that have not received a successful push for the configured interval. Failed pushes do not extend the lifetime of a group, and groups without a last successful push (including groups restored from older persistence files) are never expired.
+
 ## 1.11.5 / 2026-10-21
 
 * [SECURITY] Build with Go 1.27.3 to fix vulnerabilities in `net/http`, `net/textproto`, `crypto/tls` and `html/template`.

@@ -65,6 +65,7 @@ func main() {
 		enableAdminAPI      = app.Flag("web.enable-admin-api", "Enable API endpoints for admin control actions.").Default("false").Bool()
 		persistenceFile     = app.Flag("persistence.file", "File to persist metrics. If empty, metrics are only kept in memory.").Default("").String()
 		persistenceInterval = app.Flag("persistence.interval", "The minimum interval at which to write out the persistence file.").Default("5m").Duration()
+		metricsExpiration   = app.Flag("metrics.expiration-interval", "The interval after which a metric group is deleted if it has not received a successful push. The group is deleted entirely, based on the time of the last successful push (failed pushes do not count). A value of 0 means that groups never expire.").Default("0s").Duration()
 		pushUnchecked       = app.Flag("push.disable-consistency-check", "Do not check consistency of pushed metrics. DANGEROUS.").Default("false").Bool()
 		pushUTF8Names       = app.Flag("push.enable-utf8-names", "Allow UTF-8 characters in metric and label names.").Default("false").Bool()
 		promlogConfig       = promslog.Config{Style: promslog.GoKitStyle}
@@ -94,7 +95,7 @@ func main() {
 		}
 	}
 
-	ms := storage.NewDiskMetricStore(*persistenceFile, *persistenceInterval, prometheus.DefaultGatherer, logger)
+	ms := storage.NewDiskMetricStore(*persistenceFile, *persistenceInterval, *metricsExpiration, prometheus.DefaultGatherer, logger)
 
 	if *pushUTF8Names {
 		handler.EscapingScheme = model.ValueEncodingEscaping

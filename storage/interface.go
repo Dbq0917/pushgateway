@@ -109,6 +109,13 @@ type GroupingKeyToMetricGroup map[string]MetricGroup
 type MetricGroup struct {
 	Labels  map[string]string
 	Metrics NameToTimestampedMetricFamilyMap
+	// LastPush is the timestamp of the last successful push to the group.
+	// It is the basis for automatic expiration: a group whose LastPush is
+	// older than the configured expiration interval is removed entirely.
+	// A failed push does not update it. The zero value means the group has
+	// never had a successful push (or was restored from a persistence file
+	// written before this field existed); such groups are never expired.
+	LastPush time.Time
 }
 
 // SortedLabels returns the label names of the grouping labels sorted
